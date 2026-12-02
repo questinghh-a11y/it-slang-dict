@@ -17,7 +17,7 @@ const CATEGORY_ICONS = {
 };
 
 const state = {
-  terms: [], categories: [], activeCategory: null, search: "", view: "categories",
+  terms: [], categories: [], activeCategory: null, allMode: false, search: "", view: "categories",
   editingId: null, viewingTerm: null, token: localStorage.getItem(TOKEN_KEY) || null, user: null,
 };
 
@@ -140,6 +140,12 @@ async function refreshView() {
     $("#termsHeadCount").textContent = "";
     await loadTerms(); return;
   }
+  if (state.allMode) {
+    showView("terms");
+    $("#backToCategoriesBtn").classList.remove("hidden");
+    $("#termsHeadTitle").textContent = "ВСЕ ЗАПИСИ";
+    await loadTerms(); return;
+  }
   if (state.activeCategory) {
     showView("terms");
     $("#backToCategoriesBtn").classList.remove("hidden");
@@ -186,7 +192,7 @@ function renderCategoriesView() {
     card.className = "category-card";
     const icon = CATEGORY_ICONS[c.name] || "[ DATA ]";
     card.innerHTML = `<div class="cat-icon">${icon}</div><div class="cat-name">${c.name.toUpperCase()}</div><div class="cat-count">ЗАПИСЕЙ: ${c.count}</div><div class="cat-arrow">>></div>`;
-    card.onclick = () => { state.activeCategory = c.name; state.search = ""; searchInput.value = ""; refreshView(); window.scrollTo({ top: 0, behavior: "smooth" }); };
+    card.onclick = () => { state.activeCategory = c.name; state.allMode = false; state.search = ""; searchInput.value = ""; refreshView(); window.scrollTo({ top: 0, behavior: "smooth" }); };
     box.appendChild(card);
   });
 }
@@ -430,12 +436,14 @@ searchInput.addEventListener("input", (e) => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
     state.search = e.target.value.trim();
+    state.allMode = false;
     if (state.search) state.activeCategory = null;
     refreshView();
   }, 250);
 });
 
-$("#backToCategoriesBtn").addEventListener("click", () => { state.activeCategory = null; state.search = ""; searchInput.value = ""; refreshView(); window.scrollTo({ top: 0, behavior: "smooth" }); });
+$("#backToCategoriesBtn").addEventListener("click", () => { state.activeCategory = null; state.allMode = false; state.search = ""; searchInput.value = ""; refreshView(); window.scrollTo({ top: 0, behavior: "smooth" }); });
+$("#allTermsBtn").addEventListener("click", () => { state.activeCategory = null; state.allMode = true; state.search = ""; searchInput.value = ""; refreshView(); window.scrollTo({ top: 0, behavior: "smooth" }); });
 $("#addBtn").addEventListener("click", () => openForm());
 $("#termForm").addEventListener("submit", submitForm);
 $("#loginForm").addEventListener("submit", submitLogin);

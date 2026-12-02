@@ -40,9 +40,16 @@ from passlib.hash import pbkdf2_sha256
 BASE_DIR = Path(__file__).resolve().parent
 FRONTEND_DIR = BASE_DIR.parent / "frontend"
 
-DATABASE_URL = os.environ.get("DATABASE_URL", f"sqlite:///{BASE_DIR / 'slang.db'}")
+# Layero передаёт строку подключения кmanaged-базе в LAYERO_DATABASE_URL.
+DATABASE_URL = (
+    os.environ.get("LAYERO_DATABASE_URL")
+    or os.environ.get("DATABASE_URL")
+    or f"sqlite:///{BASE_DIR / 'slang.db'}"
+)
 if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg2://", 1)
+elif DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg2://", 1)
 
 connect_args = {}
 if DATABASE_URL.startswith("sqlite"):
@@ -202,9 +209,14 @@ def client_info(request: Optional[Request]) -> tuple[Optional[str], Optional[str
         return None, None
     ip = None
     ua = request.headers.get("user-agent")
+    # X-Real-IP выставляет сама платформа, посетитель его не подменит.
+    real_ip = request.headers.get("x-real-ip")
     forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        ip = forwarded.split(",")[0].strip()
+    if real_ip:
+        ip = real_ip.strip()
+    elif forwarded:
+        # В цепочке X-Forwarded-For последний адрес дописывает платформа.
+        ip = forwarded.split(",")[-1].strip()
     elif request.client:
         ip = request.client.host
     if ua and len(ua) > 300:
@@ -803,6 +815,12 @@ def random_term(db: Session = Depends(get_db)):
     if not ids:
         raise HTTPException(404, "Словарь пуст")
     return db.get(Term, random.choice(ids))
+
+
+@app.get("/health")
+def health(db: Session = Depends(get_db)):
+    db.execute(text("SELECT 1"))
+    return {"status": "ok"}
 
 
 # ---------------- статика ----------------

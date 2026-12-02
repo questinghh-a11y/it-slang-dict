@@ -18,3 +18,12 @@ __pycache__/
 # Настройки IDE
 .idea/
 .vscode/
+# Локальная БД и служебные файлы
+*.db-journal
+*.db-wal
+*.db-shm
+
+
+# Служебная привязка Layero
+.layero/
+
