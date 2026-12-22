@@ -28,7 +28,7 @@ python -m uvicorn backend.main:app --reload --port 8000
 | `COOKIE_SECURE` | `true` для HTTPS; `false` только для локального HTTP |
 | `SESSION_TTL_HOURS` | Срок жизни сессии, по умолчанию 12 часов |
 | `ALLOWED_ORIGINS` | Разрешённые CORS origins через запятую; по умолчанию cross-origin доступ закрыт |
-| `TRUST_PROXY_HEADERS` | `true` только если доверенный reverse proxy перезаписывает forwarded headers |
+| `TRUST_PROXY_HEADERS` | `true` только если доверенный reverse proxy перезаписывает forwarded headers; для Layero включено в `layero.json` по исходному комментарию проекта об `X-Real-IP` |
 | `LOG_RETENTION_DAYS` | Срок хранения журналов, по умолчанию 180 дней |
 | `PRIVACY_POLICY_VERSION` | Версия текста согласия |
 | `SMTP_*` | Необязательная отправка почты |

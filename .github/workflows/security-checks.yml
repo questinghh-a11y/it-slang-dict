@@ -1,6 +1,7 @@
 name: Security checks
 
 on:
+  workflow_dispatch:
   push:
     branches: [main, "fix/**"]
   pull_request:
