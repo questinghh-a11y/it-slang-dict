@@ -60,5 +60,5 @@ SQLite годится только для локальной разработк�
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt
 python -m compileall -q backend
-pytest -q
+python -m pytest -q
 ```

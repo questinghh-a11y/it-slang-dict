@@ -8,6 +8,7 @@ Env:       DATABASE_URL, ADMIN_USERNAME, ADMIN_PASSWORD,
 from __future__ import annotations
 
 import os
+import asyncio
 import json
 import csv
 import io
@@ -18,7 +19,7 @@ import hashlib
 import html as html_lib
 import time
 from threading import Lock
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -31,7 +32,7 @@ from fastapi import (FastAPI, HTTPException, Query, Depends, Cookie,
 from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, EmailStr
+from pydantic import BaseModel, Field, EmailStr, field_validator
 from sqlalchemy import (create_engine, Column, Integer, String, Text,
                         Boolean, DateTime, ForeignKey, func, or_, and_,
                         text, inspect)
@@ -84,17 +85,25 @@ def csv_safe(value) -> str:
 
 
 def enforce_rate_limit(request: Request, bucket: str, limit: int, window: int) -> None:
-    address = request.client.host if request.client else "unknown"
+    # client_info honors proxy headers only when TRUST_PROXY_HEADERS is explicitly enabled.
+    address = client_info(request)[0] or "unknown"
     key = f"{bucket}:{address}"
     now = time.monotonic()
     with _RATE_LOCK:
-        recent = [t for t in _RATE_BUCKETS.get(key, []) if now - t < window]
+        recent = [stamp for stamp in _RATE_BUCKETS.get(key, []) if now - stamp < window]
         if len(recent) >= limit:
             retry = max(1, int(window - (now - recent[0])))
             _RATE_BUCKETS[key] = recent
             raise HTTPException(429, "Слишком много запросов. Повторите позже.", headers={"Retry-After": str(retry)})
         recent.append(now)
         _RATE_BUCKETS[key] = recent
+        if len(_RATE_BUCKETS) > 10_000:
+            stale_before = now - 3600
+            for candidate in [
+                key for key, stamps in _RATE_BUCKETS.items()
+                if not stamps or stamps[-1] < stale_before
+            ]:
+                _RATE_BUCKETS.pop(candidate, None)
 
 
 def session_ref_for_request(request: Request) -> Optional[str]:
@@ -268,7 +277,8 @@ def client_info(request: Optional[Request]) -> tuple[Optional[str], Optional[str
     if os.getenv("TRUST_PROXY_HEADERS", "false").lower() == "true":
         forwarded = request.headers.get("x-forwarded-for")
         real_ip = request.headers.get("x-real-ip")
-        candidate = real_ip or (forwarded.split(",")[0].strip() if forwarded else "")
+        # The platform appends its trusted hop to this chain; use the final value.
+        candidate = real_ip or (forwarded.split(",")[-1].strip() if forwarded else "")
         if candidate:
             ip = candidate[:64]
     ua = request.headers.get("user-agent")
@@ -342,10 +352,20 @@ class RegisterIn(BaseModel):
     email: Optional[EmailStr] = None
     privacy_consent: bool = Field(...)
 
+    @field_validator("username", mode="before")
+    @classmethod
+    def trim_username(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
 
 class LoginIn(BaseModel):
-    username: str
-    password: str
+    username: str = Field(..., min_length=3, max_length=50)
+    password: str = Field(..., min_length=1, max_length=200)
+
+    @field_validator("username", mode="before")
+    @classmethod
+    def trim_username(cls, value):
+        return value.strip() if isinstance(value, str) else value
 
 
 class ProfileIn(BaseModel):
@@ -774,7 +794,9 @@ def cleanup_expired_records():
     db = SessionLocal()
     try:
         now = datetime.utcnow()
-        db.query(SessionToken).filter((SessionToken.expires_at.is_(None)) | (SessionToken.expires_at <= now)).delete(synchronize_session=False)
+        db.query(SessionToken).filter(
+            (SessionToken.expires_at.is_(None)) | (SessionToken.expires_at <= now)
+        ).delete(synchronize_session=False)
         cutoff = now - timedelta(days=LOG_RETENTION_DAYS)
         db.query(EditLog).filter(EditLog.created_at < cutoff).delete(synchronize_session=False)
         db.commit()
@@ -782,9 +804,15 @@ def cleanup_expired_records():
         db.close()
 
 
+async def retention_worker():
+    """Re-apply the retention policy daily while the server is running."""
+    while True:
+        await asyncio.sleep(24 * 60 * 60)
+        await asyncio.to_thread(cleanup_expired_records)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Код выполняется при запуске сервера
     print("Запуск сервера...")
     Base.metadata.create_all(engine)
     migrate()
@@ -792,9 +820,15 @@ async def lifespan(app: FastAPI):
     migrate_dictionary_corrections()
     seed_terms_if_empty()
     cleanup_expired_records()
-    yield
-    # Код выполняется при остановке сервера
-    print("Остановка сервера...")
+
+    retention_task = asyncio.create_task(retention_worker())
+    try:
+        yield
+    finally:
+        retention_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await retention_task
+        print("Остановка сервера...")
 
 
 # ---------------- приложение ----------------
@@ -814,8 +848,9 @@ async def security_headers_and_csrf(request: Request, call_next):
     if (request.url.path.startswith("/api/")
             and request.method in {"POST", "PUT", "PATCH", "DELETE"}
             and request.headers.get("x-csrf-guard") != "1"):
-        return JSONResponse(status_code=403, content={"detail": "CSRF validation failed"})
-    response = await call_next(request)
+        response = JSONResponse(status_code=403, content={"detail": "CSRF validation failed"})
+    else:
+        response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
