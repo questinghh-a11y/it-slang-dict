@@ -81,7 +81,7 @@
         <div class="modal-content" role="dialog" aria-modal="true" aria-hidden="true" tabindex="-1" aria-label="Добавление или редактирование термина">
             <div class="modal-header">
                 <h3 id="formTitle">ВНЕСЕНИЕ ЗАПИСИ</h3>
-                <button class="close-btn" data-close>[ X ]</button>
+                <button class="close-btn" data-close aria-label="Закрыть окно">[ X ]</button>
             </div>
             <form id="termForm">
                 <label for="termInput">ТЕРМИН *</label>
@@ -101,7 +101,7 @@
     <!-- МОДАЛЬНОЕ ОКНО: Авторизация -->
     <div id="loginModal" class="modal hidden">
         <div class="modal-content" role="dialog" aria-modal="true" aria-hidden="true" tabindex="-1" aria-label="Вход в систему">
-            <div class="modal-header"><h3>АВТОРИЗАЦИЯ</h3><button class="close-btn" data-close>[ X ]</button></div>
+            <div class="modal-header"><h3>АВТОРИЗАЦИЯ</h3><button class="close-btn" data-close aria-label="Закрыть окно">[ X ]</button></div>
             <form id="loginForm">
                 <label for="loginUsername">ИДЕНТИФИКАТОР</label><input id="loginUsername" type="text" name="username" autocomplete="username" required>
                 <label for="loginPassword">ПАРОЛЬ</label><input id="loginPassword" type="password" name="password" autocomplete="current-password" required>
@@ -116,7 +116,7 @@
     <!-- МОДАЛЬНОЕ ОКНО: Регистрация (с 152-ФЗ) -->
     <div id="registerModal" class="modal hidden">
         <div class="modal-content" role="dialog" aria-modal="true" aria-hidden="true" tabindex="-1" aria-label="Регистрация пользователя">
-            <div class="modal-header"><h3>СОЗДАНИЕ ПРОФИЛЯ</h3><button class="close-btn" data-close>[ X ]</button></div>
+            <div class="modal-header"><h3>СОЗДАНИЕ ПРОФИЛЯ</h3><button class="close-btn" data-close aria-label="Закрыть окно">[ X ]</button></div>
             <form id="registerForm">
                 <label for="registerUsername">ЛОГИН *</label><input id="registerUsername" type="text" name="username" autocomplete="username" required minlength="3" maxlength="50">
                 <label for="registerPassword">ПАРОЛЬ *</label><input id="registerPassword" type="password" name="password" autocomplete="new-password" required minlength="12" maxlength="200">
@@ -140,7 +140,7 @@
     <!-- МОДАЛЬНОЕ ОКНО: Профиль -->
     <div id="profileModal" class="modal hidden">
         <div class="modal-content" role="dialog" aria-modal="true" aria-hidden="true" tabindex="-1" aria-label="Профиль пользователя">
-            <div class="modal-header"><h3>ПРОФИЛЬ</h3><button class="close-btn" data-close>[ X ]</button></div>
+            <div class="modal-header"><h3>ПРОФИЛЬ</h3><button class="close-btn" data-close aria-label="Закрыть окно">[ X ]</button></div>
             <form id="profileForm">
                 <label for="profileUsername">ИДЕНТИФИКАТОР</label><input id="profileUsername" type="text" name="username" autocomplete="username" disabled style="opacity: 0.5;">
                 <label for="profileEmail">EMAIL</label><input id="profileEmail" type="email" name="email" autocomplete="email" maxlength="150" placeholder="mail@example.com">
@@ -152,7 +152,7 @@
     <!-- МОДАЛЬНОЕ ОКНО: Пользователи (Админ) -->
     <div id="usersModal" class="modal hidden">
         <div class="modal-content" style="max-width: 600px;" role="dialog" aria-modal="true" aria-hidden="true" tabindex="-1" aria-label="Список пользователей">
-            <div class="modal-header"><h3>РЕЕСТР ПЕРСОНАЛА</h3><button class="close-btn" data-close>[ X ]</button></div>
+            <div class="modal-header"><h3>РЕЕСТР ПЕРСОНАЛА</h3><button class="close-btn" data-close aria-label="Закрыть окно">[ X ]</button></div>
             <div id="usersList" class="users-list"></div>
         </div>
     </div>
@@ -160,12 +160,12 @@
     <!-- МОДАЛЬНОЕ ОКНО: Логи системы -->
     <div id="logsModal" class="modal hidden">
         <div class="modal-content" style="max-width: 900px;" role="dialog" aria-modal="true" aria-hidden="true" tabindex="-1" aria-label="Журнал операций">
-            <div class="modal-header"><h3>ЖУРНАЛ ОПЕРАЦИЙ</h3><button class="close-btn" data-close>[ X ]</button></div>
+            <div class="modal-header"><h3>ЖУРНАЛ ОПЕРАЦИЙ</h3><button class="close-btn" data-close aria-label="Закрыть окно">[ X ]</button></div>
             <div class="log-filters">
-                <input type="text" id="logFilterUser" placeholder="Пользователь" class="hidden">
-                <select id="logFilterAction"><option value="">Все действия</option></select>
-                <input type="date" id="logFilterFrom">
-                <input type="date" id="logFilterTo">
+                <input type="text" id="logFilterUser" aria-label="Фильтр по пользователю" placeholder="Пользователь" class="hidden">
+                <select id="logFilterAction" aria-label="Фильтр по типу действия"><option value="">Все действия</option></select>
+                <input type="date" id="logFilterFrom" aria-label="Дата начала периода">
+                <input type="date" id="logFilterTo" aria-label="Дата окончания периода">
                 <button id="logApplyBtn" class="btn">[ ФИЛЬТР ]</button>
                 <button id="logResetBtn" class="btn ghost">[ СБРОС ]</button>
                 <button id="logExportBtn" class="btn">[ CSV ]</button>
