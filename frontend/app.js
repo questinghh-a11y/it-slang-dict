@@ -1,5 +1,6 @@
 const API = "/api";
 const TOKEN_KEY = "it_slang_token";
+localStorage.removeItem(TOKEN_KEY);
 
 const CATEGORY_ICONS = {
   "Процесс разработки": "[ DEV ]",
@@ -18,7 +19,7 @@ const CATEGORY_ICONS = {
 
 const state = {
   terms: [], categories: [], activeCategory: null, allMode: false, search: "", view: "categories",
-  editingId: null, viewingTerm: null, token: localStorage.getItem(TOKEN_KEY) || null, user: null,
+  editingId: null, viewingTerm: null, token: null, user: null,
 };
 
 const logState = { items: [], offset: 0, limit: 50, total: 0, actionsLoaded: false };
@@ -66,12 +67,13 @@ themeToggleBtn.addEventListener("click", () => {
 
 // --- API ---
 async function api(path, options = {}) {
+  const method = String(options.method || "GET").toUpperCase();
   const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
-  if (state.token) headers["X-Session-Token"] = state.token;
-  const res = await fetch(API + path, { headers, ...options });
+  if (!["GET", "HEAD", "OPTIONS"].includes(method)) headers["X-CSRF-Guard"] = "1";
+  const res = await fetch(API + path, { ...options, method, headers, credentials: "same-origin" });
   if (res.status === 204) return null;
   const data = await res.json().catch(() => null);
-  if (res.status === 401 && state.token) {
+  if (res.status === 401 && state.user) {
     logout(true);
     throw new Error("СЕССИЯ ЗАВЕРШЕНА. ТРЕБУЕТСЯ АВТОРИЗАЦИЯ.");
   }
@@ -102,27 +104,28 @@ function updateAuthUI() {
   }
 }
 
-function setSession(token, user) {
-  state.token = token; state.user = user;
-  if (token) localStorage.setItem(TOKEN_KEY, token);
-  else localStorage.removeItem(TOKEN_KEY);
+function setSession(user) {
+  state.token = null;
+  state.user = user || null;
+  localStorage.removeItem(TOKEN_KEY);
   updateAuthUI();
 }
 
 function logout(silent = false) {
-  if (state.token) fetch(API + "/auth/logout", { method: "POST", headers: { "X-Session-Token": state.token } }).catch(() => {});
-  setSession(null, null);
+  fetch(API + "/auth/logout", { method: "POST", credentials: "same-origin", headers: { "X-CSRF-Guard": "1" } }).catch(() => {});
+  setSession(null);
   if (!silent) toast("ВЫХОД ИЗ СИСТЕМЫ ВЫПОЛНЕН");
   refreshView();
 }
 
 async function restoreSession() {
-  if (!state.token) return;
   try {
-    const me = await fetch(API + "/auth/me", { headers: { "X-Session-Token": state.token } });
+    const me = await fetch(API + "/auth/me", { credentials: "same-origin" });
     if (!me.ok) throw new Error();
-    state.user = await me.json();
-  } catch { setSession(null, null); }
+    setSession(await me.json());
+  } catch {
+    setSession(null);
+  }
 }
 
 // --- ЭКРАНЫ ---
@@ -191,7 +194,19 @@ function renderCategoriesView() {
     const card = document.createElement("div");
     card.className = "category-card";
     const icon = CATEGORY_ICONS[c.name] || "[ DATA ]";
-    card.innerHTML = `<div class="cat-icon">${icon}</div><div class="cat-name">${c.name.toUpperCase()}</div><div class="cat-count">ЗАПИСЕЙ: ${c.count}</div><div class="cat-arrow">>></div>`;
+    const iconEl = document.createElement("div");
+    iconEl.className = "cat-icon";
+    iconEl.textContent = icon;
+    const nameEl = document.createElement("div");
+    nameEl.className = "cat-name";
+    nameEl.textContent = String(c.name || "").toUpperCase();
+    const countEl = document.createElement("div");
+    countEl.className = "cat-count";
+    countEl.textContent = `ЗАПИСЕЙ: ${Number(c.count) || 0}`;
+    const arrowEl = document.createElement("div");
+    arrowEl.className = "cat-arrow";
+    arrowEl.textContent = ">>";
+    card.append(iconEl, nameEl, countEl, arrowEl);
     card.onclick = () => { state.activeCategory = c.name; state.allMode = false; state.search = ""; searchInput.value = ""; refreshView(); window.scrollTo({ top: 0, behavior: "smooth" }); };
     box.appendChild(card);
   });
@@ -202,7 +217,15 @@ function renderGrid() {
   state.terms.forEach((t) => {
     const card = document.createElement("article");
     card.className = "card";
-    card.innerHTML = `<span class="badge">[ ${t.category.toUpperCase()} ]</span><h3>${t.term}</h3><p class="short">${t.definition}</p>`;
+    const badge = document.createElement("span");
+    badge.className = "badge";
+    badge.textContent = `[ ${String(t.category || "").toUpperCase()} ]`;
+    const heading = document.createElement("h3");
+    heading.textContent = String(t.term || "");
+    const description = document.createElement("p");
+    description.className = "short";
+    description.textContent = String(t.definition || "");
+    card.append(badge, heading, description);
     card.onclick = (e) => { if (!e.target.closest(".btn")) openView(t); };
     if (isAdmin()) {
       const actions = document.createElement("div");
@@ -227,10 +250,27 @@ function escapeHtml(str) {
 }
 
 // --- МОДАЛКИ ---
-function openModal(id) { $(id).classList.remove("hidden"); }
+let lastDialogTrigger = null;
+function openModal(id) {
+  const modal = $(id);
+  if (!modal) return;
+  lastDialogTrigger = document.activeElement;
+  modal.classList.remove("hidden");
+  const dialog = modal.querySelector('[role="dialog"]') || modal;
+  dialog.setAttribute("aria-hidden", "false");
+  const first = dialog.querySelector('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled])');
+  (first || dialog).focus();
+}
 function closeAll() {
-  ["#viewModal", "#formModal", "#loginModal", "#registerModal", "#logsModal", "#usersModal", "#profileModal"].forEach(id => $(id).classList.add("hidden"));
+  ["#viewModal", "#formModal", "#loginModal", "#registerModal", "#logsModal", "#usersModal", "#profileModal"].forEach(id => {
+    const modal = $(id);
+    modal.classList.add("hidden");
+    const dialog = modal.querySelector('[role="dialog"]');
+    if (dialog) dialog.setAttribute("aria-hidden", "true");
+  });
   state.editingId = null; state.viewingTerm = null;
+  if (lastDialogTrigger instanceof HTMLElement && document.contains(lastDialogTrigger)) lastDialogTrigger.focus();
+  lastDialogTrigger = null;
 }
 
 function openView(term) {
@@ -294,7 +334,7 @@ async function submitLogin(e) {
   e.preventDefault(); const f = e.target;
   try {
     const data = await api("/auth/login", { method: "POST", body: JSON.stringify({ username: f.username.value, password: f.password.value }) });
-    setSession(data.token, data.user); closeAll(); refreshView(); toast(`ДОСТУП РАЗРЕШЕН. ПРИВЕТ, ${data.user.username.toUpperCase()}`, "success");
+    setSession(data.user); closeAll(); refreshView(); toast(`ДОСТУП РАЗРЕШЕН. ПРИВЕТ, ${data.user.username.toUpperCase()}`, "success");
   } catch (err) { toast(err.message, "error"); }
 }
 
@@ -304,9 +344,12 @@ async function submitRegister(e) {
   if (!f.privacyConsent.checked) { toast("ТРЕБУЕТСЯ СОГЛАСИЕ (152-ФЗ)", "error"); return; }
 
   try {
-    await api("/auth/register", { method: "POST", body: JSON.stringify({ username: f.username.value, password: f.password.value, email: f.email.value.trim() || null }) });
+    await api("/auth/register", { method: "POST", body: JSON.stringify({
+      username: f.username.value, password: f.password.value,
+      email: f.email.value.trim() || null, privacy_consent: f.privacyConsent.checked,
+    }) });
     const data = await api("/auth/login", { method: "POST", body: JSON.stringify({ username: f.username.value, password: f.password.value }) });
-    setSession(data.token, data.user); closeAll(); refreshView(); toast(`ПРОФИЛЬ СОЗДАН. ДОБРО ПОЖАЛОВАТЬ`, "success");
+    setSession(data.user); closeAll(); refreshView(); toast(`ПРОФИЛЬ СОЗДАН. ДОБРО ПОЖАЛОВАТЬ`, "success");
   } catch (err) { toast(err.message, "error"); }
 }
 
@@ -383,9 +426,11 @@ function renderLogs() {
     const div = document.createElement("div"); div.className = "log-row";
     const detailsHtml = parseDetails(r.details); const target = r.target_name ? ` // ${escapeHtml(r.target_name).toUpperCase()}` : "";
     const meta = [];
-    if (r.ip_address) meta.push(`IP: ${r.ip_address}`); if (r.user_agent) meta.push(shortUA(r.user_agent)); if (r.session_ref) meta.push(`СЕССИЯ: #${r.session_ref}`);
+    if (r.ip_address) meta.push(`IP: ${escapeHtml(r.ip_address)}`);
+    if (r.user_agent) meta.push(escapeHtml(shortUA(r.user_agent)));
+    if (r.session_ref) meta.push(`СЕССИЯ: #${escapeHtml(r.session_ref)}`);
     div.innerHTML = `
-      <div class="log-top"><span><span class="log-action ${r.action}">[${r.action.toUpperCase()}]</span> ${escapeHtml(r.username).toUpperCase()}${target}</span><span class="log-time">${new Date(r.created_at).toLocaleString("ru")}</span></div>
+      <div class="log-top"><span><span class="log-action ${escapeHtml(String(r.action || "").replace(/[^a-z0-9_-]/gi, ""))}">[${escapeHtml(String(r.action || "").toUpperCase())}]</span> ${escapeHtml(r.username).toUpperCase()}${target}</span><span class="log-time">${new Date(r.created_at).toLocaleString("ru")}</span></div>
       ${meta.length ? `<div class="log-meta">${meta.map(m => `<span>[ ${m} ]</span>`).join("")}</div>` : ""}
       ${detailsHtml ? `<div class="log-details-full">${detailsHtml}</div>` : ""}`;
     if (detailsHtml) div.onclick = () => div.classList.toggle("expanded"); else div.classList.add("no-details");
@@ -396,7 +441,7 @@ function renderLogs() {
 async function exportLogsCSV() {
   const params = buildLogParams();
   try {
-    const res = await fetch(API + "/logs/export?" + params, { headers: state.token ? { "X-Session-Token": state.token } : {} });
+    const res = await fetch(API + "/logs/export?" + params, { credentials: "same-origin" });
     if (!res.ok) throw new Error("ОШИБКА " + res.status);
     const blob = await res.blob(); const url = URL.createObjectURL(blob); const a = document.createElement("a");
     a.href = url; a.download = `logs_${new Date().toISOString().slice(0, 10)}.csv`; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
@@ -464,7 +509,17 @@ $("#randomBtn").addEventListener("click", async () => { try { openView(await api
 
 document.querySelectorAll("[data-close]").forEach(el => el.addEventListener("click", closeAll));
 document.querySelectorAll(".modal").forEach(m => m.addEventListener("click", (e) => { if (e.target === m) closeAll(); }));
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeAll(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { closeAll(); return; }
+  if (e.key !== "Tab") return;
+  const dialog = document.querySelector('.modal:not(.hidden) [role="dialog"]');
+  if (!dialog) return;
+  const controls = [...dialog.querySelectorAll('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled])')];
+  if (!controls.length) { e.preventDefault(); dialog.focus(); return; }
+  const first = controls[0], last = controls[controls.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+});
 
 // ==========================================
 // ПАСХАЛКА 1: "ФОНАРИК" (Клик по зеленой точке)

@@ -14,6 +14,10 @@ import io
 import random
 import secrets
 import smtplib
+import hashlib
+import html as html_lib
+import time
+from threading import Lock
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from email.mime.text import MIMEText
@@ -22,9 +26,9 @@ from email.utils import formataddr
 from pathlib import Path
 from typing import Optional
 
-from fastapi import (FastAPI, HTTPException, Query, Depends, Header,
-                     BackgroundTasks, Request)
-from fastapi.responses import StreamingResponse
+from fastapi import (FastAPI, HTTPException, Query, Depends, Cookie,
+                     BackgroundTasks, Request, Response)
+from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, EmailStr
@@ -59,6 +63,44 @@ engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=Tr
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 Base = declarative_base()
 
+SESSION_COOKIE_NAME = os.getenv("SESSION_COOKIE_NAME", "it_slang_session")
+SESSION_TTL_HOURS = max(1, int(os.getenv("SESSION_TTL_HOURS", "12")))
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true").lower() == "true"
+PRIVACY_POLICY_VERSION = os.getenv("PRIVACY_POLICY_VERSION", "2026-12-22")
+LOG_RETENTION_DAYS = max(1, int(os.getenv("LOG_RETENTION_DAYS", "180")))
+ALLOWED_ORIGINS = [v.strip().rstrip("/") for v in os.getenv("ALLOWED_ORIGINS", "").split(",") if v.strip()]
+_RATE_BUCKETS: dict[str, list[float]] = {}
+_RATE_LOCK = Lock()
+
+
+def hash_session_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def csv_safe(value) -> str:
+    value = "" if value is None else str(value)
+    probe = value.lstrip(" \t\r\n")
+    return "'" + value if probe.startswith(("=", "+", "-", "@")) else value
+
+
+def enforce_rate_limit(request: Request, bucket: str, limit: int, window: int) -> None:
+    address = request.client.host if request.client else "unknown"
+    key = f"{bucket}:{address}"
+    now = time.monotonic()
+    with _RATE_LOCK:
+        recent = [t for t in _RATE_BUCKETS.get(key, []) if now - t < window]
+        if len(recent) >= limit:
+            retry = max(1, int(window - (now - recent[0])))
+            _RATE_BUCKETS[key] = recent
+            raise HTTPException(429, "Слишком много запросов. Повторите позже.", headers={"Retry-After": str(retry)})
+        recent.append(now)
+        _RATE_BUCKETS[key] = recent
+
+
+def session_ref_for_request(request: Request) -> Optional[str]:
+    raw = request.cookies.get(SESSION_COOKIE_NAME)
+    return hash_session_token(raw)[:8] if raw else None
+
 
 # ---------------- модели ----------------
 class User(Base):
@@ -67,6 +109,8 @@ class User(Base):
     username = Column(String(50), unique=True, nullable=False, index=True)
     password_hash = Column(String(200), nullable=False)
     email = Column(String(150), nullable=True)
+    consent_at = Column(DateTime, nullable=True)
+    consent_version = Column(String(40), nullable=True)
     role = Column(String(20), nullable=False, default="user")
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
@@ -77,6 +121,7 @@ class SessionToken(Base):
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"),
                      nullable=False)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    expires_at = Column(DateTime, nullable=True, index=True)
     user = relationship("User")
 
 
@@ -122,6 +167,17 @@ def migrate():
         with engine.begin() as conn:
             if "email" not in cols:
                 conn.execute(text("ALTER TABLE users ADD COLUMN email VARCHAR(150)"))
+            if "consent_at" not in cols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN consent_at TIMESTAMP"))
+            if "consent_version" not in cols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN consent_version VARCHAR(40)"))
+
+    if "sessions" in tables:
+        cols = {c["name"] for c in inspect(engine).get_columns("sessions")}
+        if "expires_at" not in cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE sessions ADD COLUMN expires_at TIMESTAMP"))
+                conn.execute(text("DELETE FROM sessions"))
 
     if "edit_log" in tables:
         cols = {c["name"] for c in inspector.get_columns("edit_log")}
@@ -182,10 +238,11 @@ def render_welcome(username: str):
     subject = "Добро пожаловать в Словарь ИТ-сленга"
     text = (f"Привет, {username}!\n\n"
             f"Твой аккаунт создан.\n\n— Словарь ИТ-сленга")
+    safe_username = html_lib.escape(username)
     html = f"""<!doctype html>
 <html><body style="font-family:sans-serif;background:#0f1117;color:#e6e9ef;padding:24px">
 <div style="max-width:520px;margin:auto;background:#171a23;border-radius:16px;padding:28px;border:1px solid #2a2f3d">
-<h2 style="color:#22d3ee;margin:0 0 16px">Привет, {username}!</h2>
+<h2 style="color:#22d3ee;margin:0 0 16px">Привет, {safe_username}!</h2>
 <p style="line-height:1.6;color:#cdd3e0">Твой аккаунт создан.</p>
 <p style="color:#8b93a7;font-size:13px;margin-top:24px">— Словарь ИТ-сленга</p>
 </div></body></html>"""
@@ -194,7 +251,7 @@ def render_welcome(username: str):
 
 # ---------------- пароли и логи ----------------
 def hash_password(pw: str) -> str:
-    return pbkdf2_sha256.hash(pw)
+    return pbkdf2_sha256.using(rounds=600_000).hash(pw)
 
 
 def verify_password(pw: str, hashed: str) -> bool:
@@ -207,18 +264,14 @@ def verify_password(pw: str, hashed: str) -> bool:
 def client_info(request: Optional[Request]) -> tuple[Optional[str], Optional[str]]:
     if request is None:
         return None, None
-    ip = None
+    ip = request.client.host if request.client else None
+    if os.getenv("TRUST_PROXY_HEADERS", "false").lower() == "true":
+        forwarded = request.headers.get("x-forwarded-for")
+        real_ip = request.headers.get("x-real-ip")
+        candidate = real_ip or (forwarded.split(",")[0].strip() if forwarded else "")
+        if candidate:
+            ip = candidate[:64]
     ua = request.headers.get("user-agent")
-    # X-Real-IP выставляет сама платформа, посетитель его не подменит.
-    real_ip = request.headers.get("x-real-ip")
-    forwarded = request.headers.get("x-forwarded-for")
-    if real_ip:
-        ip = real_ip.strip()
-    elif forwarded:
-        # В цепочке X-Forwarded-For последний адрес дописывает платформа.
-        ip = forwarded.split(",")[-1].strip()
-    elif request.client:
-        ip = request.client.host
     if ua and len(ua) > 300:
         ua = ua[:297] + "..."
     return ip, ua
@@ -255,13 +308,17 @@ def get_db():
 
 
 def get_current_user(
-    x_session_token: Optional[str] = Header(None),
+    session_cookie: Optional[str] = Cookie(None, alias=SESSION_COOKIE_NAME),
     db: Session = Depends(get_db),
 ) -> Optional[User]:
-    if not x_session_token:
+    if not session_cookie:
         return None
-    sess = db.get(SessionToken, x_session_token)
+    sess = db.get(SessionToken, hash_session_token(session_cookie))
     if not sess:
+        return None
+    if not sess.expires_at or sess.expires_at <= datetime.utcnow():
+        db.delete(sess)
+        db.commit()
         return None
     return sess.user
 
@@ -281,8 +338,9 @@ def require_admin(user: User = Depends(require_user)) -> User:
 # ---------------- схемы Pydantic ----------------
 class RegisterIn(BaseModel):
     username: str = Field(..., min_length=3, max_length=50)
-    password: str = Field(..., min_length=6, max_length=200)
+    password: str = Field(..., min_length=12, max_length=200)
     email: Optional[EmailStr] = None
+    privacy_consent: bool = Field(...)
 
 
 class LoginIn(BaseModel):
@@ -347,10 +405,10 @@ SEED = [
     ("Деплой", "Процесс разработки", "Выкатка кода на сервер, где им пользуются пользователи.", "Деплой в пятницу — плохая примета."),
     ("Баг", "Код и качество", "Ошибка в программе, из-за которой она работает не так.", "Поймал баг в пустом поле."),
     ("Фича", "Код и качество", "Новая функциональность продукта.", "За фичу отвечает фронт."),
-    ("Рефакторинг", "Код и качество", "Переписывание кода без изменения поведения.", "Разбил функцию на три."),
+    ("Рефакторинг", "Код и качество", "Изменение внутренней структуры кода без изменения внешнего поведения, чтобы улучшить читаемость и сопровождаемость.", "Разбил функцию на три, сохранив поведение."),
     ("Костыль", "Код и качество", "Временное некрасивое решение.", "Поставил костыль перед релизом."),
     ("Сервер", "Инфраструктура", "Компьютер или программа, принимающая запросы.", "Упал сервер — половина клиентов легла."),
-    ("Докер", "Инфраструктура", "Упаковка приложения со всеми зависимостями.", "Завернул сервис в докер."),
+    ("Docker", "Инфраструктура", "Платформа контейнеризации: приложение и его зависимости упаковываются в образ и запускаются в изолированных контейнерах.", "Запустили сервис в Docker-контейнере."),
     ("Мониторинг", "Инфраструктура", "Слежение за состоянием сервиса.", "Настроили мониторинг."),
     ("Тимлид", "Команда и роли", "Руководитель команды разработчиков.", "Тимлид раздал задачи."),
     ("Сеньор", "Команда и роли", "Опытный разработчик, решающий сложные задачи сам.", "Сеньор за 20 минут нашёл баг."),
@@ -386,7 +444,7 @@ SEED = [
     ("Blocker", "Процесс разработки", "Препятствие, которое останавливает работу.", "Нет доступа к стенду — blocker."),
     ("Deadline", "Процесс разработки", "Крайний срок сдачи работы.", "Дедлайн в пятницу, успеваем."),
     ("Овертайм", "Процесс разработки", "Переработка сверх обычного графика.", "Перед релизом вышел овертайм."),
-    ("Phase gate", "Процесс разработки", "��Переход к новому этапу только после утверждения предыдущего.", "Проект прошёл phase gate."),
+    ("Phase gate", "Процесс разработки", "Контрольная точка: переход к следующему этапу разрешается после проверки и утверждения результатов предыдущего.", "Проект прошёл phase gate."),
     ("DoD", "Процесс разработки", "Definition of Done: критерии готовности задачи.", "DoD включает тесты и документацию."),
     ("Спайки", "Процесс разработки", "Экспериментальная задача ради исследования.", "Взяли спайк по новой библиотеке."),
     ("Risk", "Процесс разработки", "Возможная проблема, которая может сорвать сроки.", "Главный риск — сменился подрядчик."),
@@ -418,7 +476,7 @@ SEED = [
     ("Coverage gap", "Код и качество", "Участок кода, не покрытый тестами.", "У аутентификации coverage gap."),
     ("Regression", "Код и качество", "Повторная поломка того, что раньше работало.", "Ловим regression после рефакторинга."),
     ("Sanity check", "Код и качество", "Быстрая проверка, что ничего не сломалось.", "Sanity прогнали перед демо."),
-    ("Perfomance tuning", "Код и качество", "Оптимизация скорости работы приложения.", "Tuning сделал запрос вдвое быстрее."),
+    ("Performance tuning", "Код и качество", "Оптимизация производительности приложения: поиск узких мест и снижение времени или стоимости выполнения операций.", "Tuning сделал запрос вдвое быстрее."),
     # --- Инфраструктура ---
     ("Контейнер", "Инфраструктура", "Изолированная среда для запуска приложения.", "Контейнер поднялся за секунду."),
     ("Оркестрация", "Инфраструктура", "Автоуправление множеством контейнеров.", "Оркестрацию отдали Kubernetes."),
@@ -632,14 +690,31 @@ SEED = [
 def ensure_admin_exists():
     db = SessionLocal()
     try:
-        if db.query(User).count() == 0:
-            username = os.environ.get("ADMIN_USERNAME", "admin")
-            password = os.environ.get("ADMIN_PASSWORD", "admin12345")
-            db.add(User(username=username,
-                        password_hash=hash_password(password),
-                        role="admin"))
+        username = os.getenv("ADMIN_USERNAME", "").strip()
+        password = os.getenv("ADMIN_PASSWORD", "")
+        force_reset = os.getenv("FORCE_ADMIN_PASSWORD_RESET", "false").lower() == "true"
+        admin = db.query(User).filter(User.role == "admin").first()
+        if admin and force_reset:
+            if len(password) < 16 or len(username) < 3:
+                raise RuntimeError("Для сброса задайте ADMIN_USERNAME и ADMIN_PASSWORD не короче 16 символов")
+            target = db.query(User).filter(func.lower(User.username) == username.lower(), User.role == "admin").first()
+            if not target:
+                raise RuntimeError("ADMIN_USERNAME не совпадает с существующим администратором")
+            target.password_hash = hash_password(password)
+            db.query(SessionToken).delete(synchronize_session=False)
             db.commit()
-            print(f"[init] создан администратор: {username}")
+            print("[init] пароль администратора обновлён; все сессии отозваны")
+            return
+        if admin:
+            return
+        if len(username) < 3 or len(password) < 16:
+            raise RuntimeError("Не найден администратор. Задайте ADMIN_USERNAME и ADMIN_PASSWORD (не менее 16 символов).")
+        existing = db.query(User).filter(func.lower(User.username) == username.lower()).first()
+        if existing:
+            raise RuntimeError("ADMIN_USERNAME уже занят обычной учётной записью")
+        db.add(User(username=username, password_hash=hash_password(password), role="admin"))
+        db.commit()
+        print(f"[init] создан администратор: {username}")
     finally:
         db.close()
 
@@ -668,6 +743,45 @@ def seed_terms_if_empty():
         db.close()
 
 
+def migrate_dictionary_corrections():
+    """Correct known seed mistakes without overwriting user-edited content."""
+    db = SessionLocal()
+    try:
+        phase = db.query(Term).filter(func.lower(Term.term) == "phase gate").first()
+        if phase and "�" in (phase.definition or ""):
+            phase.definition = "Контрольная точка: переход к следующему этапу разрешается после проверки и утверждения результатов предыдущего."
+
+        wrong_perf = db.query(Term).filter(Term.term == "Perfomance tuning").first()
+        correct_perf = db.query(Term).filter(func.lower(Term.term) == "performance tuning").first()
+        if wrong_perf and not correct_perf:
+            wrong_perf.term = "Performance tuning"
+
+        wrong_docker = db.query(Term).filter(Term.term == "Докер").first()
+        correct_docker = db.query(Term).filter(func.lower(Term.term) == "docker").first()
+        if wrong_docker and not correct_docker:
+            wrong_docker.term = "Docker"
+            if wrong_docker.definition == "Упаковка приложения со всеми зависимостями.":
+                wrong_docker.definition = "Платформа контейнеризации: приложение и его зависимости упаковываются в образ и запускаются в изолированных контейнерах."
+        refactor = db.query(Term).filter(Term.term == "Рефакторинг").first()
+        if refactor and refactor.definition == "Переписывание кода без изменения поведения.":
+            refactor.definition = "Изменение внутренней структуры кода без изменения внешнего поведения, чтобы улучшить читаемость и сопровождаемость."
+        db.commit()
+    finally:
+        db.close()
+
+
+def cleanup_expired_records():
+    db = SessionLocal()
+    try:
+        now = datetime.utcnow()
+        db.query(SessionToken).filter((SessionToken.expires_at.is_(None)) | (SessionToken.expires_at <= now)).delete(synchronize_session=False)
+        cutoff = now - timedelta(days=LOG_RETENTION_DAYS)
+        db.query(EditLog).filter(EditLog.created_at < cutoff).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Код выполняется при запуске сервера
@@ -675,7 +789,9 @@ async def lifespan(app: FastAPI):
     Base.metadata.create_all(engine)
     migrate()
     ensure_admin_exists()
+    migrate_dictionary_corrections()
     seed_terms_if_empty()
+    cleanup_expired_records()
     yield
     # Код выполняется при остановке сервера
     print("Остановка сервера...")
@@ -686,14 +802,44 @@ app = FastAPI(title="IT Slang Dictionary API", version="4.0.0", lifespan=lifespa
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-CSRF-Guard"],
 )
+
+
+@app.middleware("http")
+async def security_headers_and_csrf(request: Request, call_next):
+    if (request.url.path.startswith("/api/")
+            and request.method in {"POST", "PUT", "PATCH", "DELETE"}
+            and request.headers.get("x-csrf-guard") != "1"):
+        return JSONResponse(status_code=403, content={"detail": "CSRF validation failed"})
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; "
+        "form-action 'self'; script-src 'self'; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'"
+    )
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+    return response
 
 
 # ---------------- auth ----------------
 @app.post("/api/auth/register", response_model=UserOut, status_code=201)
 def register(payload: RegisterIn, background: BackgroundTasks,
              request: Request, db: Session = Depends(get_db)):
+    enforce_rate_limit(request, "register", 5, 3600)
+    if not payload.privacy_consent:
+        raise HTTPException(400, "Необходимо принять политику обработки персональных данных")
     exists = (db.query(User)
                 .filter(func.lower(User.username) == payload.username.lower())
                 .first())
@@ -704,6 +850,8 @@ def register(payload: RegisterIn, background: BackgroundTasks,
         username=payload.username.strip(),
         password_hash=hash_password(payload.password),
         email=str(payload.email) if payload.email else None,
+        consent_at=datetime.utcnow(),
+        consent_version=PRIVACY_POLICY_VERSION,
         role="user",
     )
     db.add(user)
@@ -723,38 +871,49 @@ def register(payload: RegisterIn, background: BackgroundTasks,
 
 
 @app.post("/api/auth/login")
-def login(payload: LoginIn, request: Request, db: Session = Depends(get_db)):
+def login(payload: LoginIn, request: Request, response: Response,
+          db: Session = Depends(get_db)):
+    enforce_rate_limit(request, "login", 8, 900)
     user = (db.query(User)
               .filter(func.lower(User.username) == payload.username.lower())
               .first())
-
     if not user or not verify_password(payload.password, user.password_hash):
         fake = type("U", (), {"id": None, "username": payload.username})()
         log_action(db, fake, "login_failed", "user", None, payload.username,
                    details="неверное имя или пароль", request=request)
         db.commit()
         raise HTTPException(401, "Неверное имя или пароль")
-
-    token = secrets.token_urlsafe(32)
-    db.add(SessionToken(token=token, user_id=user.id))
+    raw_token = secrets.token_urlsafe(32)
+    digest = hash_session_token(raw_token)
+    expires_at = datetime.utcnow() + timedelta(hours=SESSION_TTL_HOURS)
+    db.add(SessionToken(token=digest, user_id=user.id, expires_at=expires_at))
     log_action(db, user, "login", "user", user.id, user.username,
-               session_ref=token[:8], request=request)
+               session_ref=digest[:8], request=request)
     db.commit()
-    return {"token": token, "user": UserOut.model_validate(user).model_dump()}
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME, value=raw_token,
+        max_age=SESSION_TTL_HOURS * 3600, httponly=True,
+        secure=COOKIE_SECURE, samesite="lax", path="/",
+    )
+    return {"user": UserOut.model_validate(user).model_dump()}
 
 
 @app.post("/api/auth/logout", status_code=204)
-def logout(x_session_token: Optional[str] = Header(None),
-           request: Request = None,
-           db: Session = Depends(get_db)):
-    if x_session_token:
-        sess = db.get(SessionToken, x_session_token)
-        if sess:
-            user = sess.user
+def logout(request: Request, response: Response, db: Session = Depends(get_db)):
+    raw_token = request.cookies.get(SESSION_COOKIE_NAME)
+    if raw_token:
+        digest = hash_session_token(raw_token)
+        session = db.get(SessionToken, digest)
+        if session:
+            user = session.user
             log_action(db, user, "logout", "user", user.id, user.username,
-                       session_ref=x_session_token[:8], request=request)
-            db.delete(sess)
+                       session_ref=digest[:8], request=request)
+            db.delete(session)
             db.commit()
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/", httponly=True,
+                           secure=COOKIE_SECURE, samesite="lax")
+    response.status_code = 204
+    return response
 
 
 @app.get("/api/auth/me", response_model=UserOut)
@@ -771,8 +930,7 @@ def get_profile(user: User = Depends(require_user)):
 def update_profile(payload: ProfileIn,
                    request: Request,
                    db: Session = Depends(get_db),
-                   user: User = Depends(require_user),
-                   x_session_token: Optional[str] = Header(None)):
+                   user: User = Depends(require_user)):
     changes = {}
     data = payload.model_dump(exclude_unset=True)
 
@@ -788,7 +946,7 @@ def update_profile(payload: ProfileIn,
         log_action(db, user, "update_profile", "user", user.id, user.username,
                    details=json.dumps(changes, ensure_ascii=False),
                    request=request,
-                   session_ref=x_session_token[:8] if x_session_token else None)
+                   session_ref=session_ref_for_request(request))
         db.commit()
 
     return user
@@ -804,8 +962,7 @@ def list_users(db: Session = Depends(get_db), _: User = Depends(require_admin)):
 def change_role(user_id: int, payload: RoleIn,
                 request: Request,
                 db: Session = Depends(get_db),
-                admin: User = Depends(require_admin),
-                x_session_token: Optional[str] = Header(None)):
+                admin: User = Depends(require_admin)):
     if payload.role not in ("admin", "user"):
         raise HTTPException(400, "Роль: 'admin' или 'user'")
     u = db.get(User, user_id)
@@ -820,7 +977,7 @@ def change_role(user_id: int, payload: RoleIn,
     log_action(db, admin, "change_role", "user", u.id, u.username,
                details=json.dumps({"from": old, "to": u.role}, ensure_ascii=False),
                request=request,
-               session_ref=x_session_token[:8] if x_session_token else None)
+               session_ref=session_ref_for_request(request))
     db.commit()
     return u
 
@@ -934,14 +1091,14 @@ def export_logs(
         w.writerow([
             r.id,
             r.created_at.strftime("%Y-%m-%d %H:%M:%S"),
-            r.username,
-            r.action,
-            r.target_type,
+            csv_safe(r.username),
+            csv_safe(r.action),
+            csv_safe(r.target_type),
             r.target_id or "",
-            r.target_name or "",
-            r.ip_address or "",
-            r.user_agent or "",
-            r.details or "",
+            csv_safe(r.target_name),
+            csv_safe(r.ip_address),
+            csv_safe(r.user_agent),
+            csv_safe(r.details),
         ])
 
     buf.seek(0)
@@ -991,8 +1148,7 @@ def get_term(term_id: int, db: Session = Depends(get_db)):
 def create_term(payload: TermCreate,
                 request: Request,
                 db: Session = Depends(get_db),
-                admin: User = Depends(require_admin),
-                x_session_token: Optional[str] = Header(None)):
+                admin: User = Depends(require_admin)):
     exists = (db.query(Term)
                 .filter(func.lower(Term.term) == payload.term.lower())
                 .first())
@@ -1007,7 +1163,7 @@ def create_term(payload: TermCreate,
     log_action(db, admin, "create", "term", t.id, t.term,
                details=json.dumps({"category": t.category}, ensure_ascii=False),
                request=request,
-               session_ref=x_session_token[:8] if x_session_token else None)
+               session_ref=session_ref_for_request(request))
     db.commit()
     return t
 
@@ -1016,8 +1172,7 @@ def create_term(payload: TermCreate,
 def update_term(term_id: int, payload: TermUpdate,
                 request: Request,
                 db: Session = Depends(get_db),
-                admin: User = Depends(require_admin),
-                x_session_token: Optional[str] = Header(None)):
+                admin: User = Depends(require_admin)):
     t = db.get(Term, term_id)
     if not t:
         raise HTTPException(404, "Термин не найден")
@@ -1040,7 +1195,7 @@ def update_term(term_id: int, payload: TermUpdate,
         log_action(db, admin, "update", "term", t.id, t.term,
                    details=json.dumps(changes, ensure_ascii=False),
                    request=request,
-                   session_ref=x_session_token[:8] if x_session_token else None)
+                   session_ref=session_ref_for_request(request))
         db.commit()
     return t
 
@@ -1049,8 +1204,7 @@ def update_term(term_id: int, payload: TermUpdate,
 def delete_term(term_id: int,
                 request: Request,
                 db: Session = Depends(get_db),
-                admin: User = Depends(require_admin),
-                x_session_token: Optional[str] = Header(None)):
+                admin: User = Depends(require_admin)):
     t = db.get(Term, term_id)
     if not t:
         raise HTTPException(404, "Термин не найден")
@@ -1059,7 +1213,7 @@ def delete_term(term_id: int,
     db.commit()
     log_action(db, admin, "delete", "term", tid, name,
                request=request,
-               session_ref=x_session_token[:8] if x_session_token else None)
+               session_ref=session_ref_for_request(request))
     db.commit()
 
 

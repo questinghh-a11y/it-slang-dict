@@ -197,3 +197,6 @@ footer a:hover { color: var(--text-bright); border-color: var(--text-bright); }
     50% { opacity: 0.85; text-shadow: 0 0 10px rgba(200, 122, 54, 0.5); }
     100% { opacity: 1; text-shadow: 0 0 25px rgba(200, 122, 54, 1); }
 }
+/* Accessibility utilities and visible keyboard focus. */
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }

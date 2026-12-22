@@ -4,7 +4,6 @@
   "startCommand": "uvicorn backend.main:app --host 0.0.0.0 --port $PORT",
   "env": {
     "PYTHONUNBUFFERED": "1",
-    "ADMIN_USERNAME": "admin",
-    "ADMIN_PASSWORD": "MetroDict-2026-Stalker"
+    "COOKIE_SECURE": "true"
   }
 }
